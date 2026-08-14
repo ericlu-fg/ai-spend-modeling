@@ -1,0 +1,12 @@
+.venv/
+.claude/
+.vscode/
+data/
+*.duckdb
+*.duckdb.wal
+.DS_Store
+__pycache__/
+.ipynb_checkpoints/
+*.pyc
+.env
+.env.*
