@@ -21,83 +21,23 @@ Gives us each testing-agent execution segmented by Fieldguide-level info (which 
 - One-hot encoded compliance type
 
 
-
-#### `ai_pipeline_execution_steps_raw` rom Postgres
+#### `ai_pipeline_execution_steps_raw` from Postgres
 Gives us what actually happened inside of an execution from Fieldguide POV to turn into features.
 i.e. which documents were selected, which procedures, which samples.
 
 - One-hot encoded V1 vs. V2 testing agents
 - One-hot encoded General vs. Population testing
 
-#### `
+#### `document_size_by_execution` and `sample_count_by_execution` from Postgres
+Merges in document size & sample data
 
+- Left-merged `document_size_by_execution.csv` on `execution_id`; converted bytes -> MiB
+- Left-merged `sample_count_by_execution.csv` on `execution_id`; forced to 0 for non-`POP` executions
 
 
 
 #### Miscellaneous callouts.
 - 07/14-07/17: near-total Langsmith cost-pipeline breakage. Coverage drops to ~4-14%, and executions completed in this range have only partial information per thread.
-
-
-
-#### Document Size & Sample Count Postgres
-
-Resolves `file_revision_ids` → `document_mib` and `population_items_table_id` → `sample_count`, both pulled via the Metabase SQL connector.
-
-`data/raw_pulls/document_size_by_execution.csv` (10,548 executions) was created by aggregating per-execution byte size via a correlated subquery (not `GROUP BY` — that made Postgres materialize the whole result before applying `LIMIT`, and timed out):
-
-```sql
-SELECT
-  s.ai_pipeline_execution_id::text AS execution_id,
-  jsonb_array_length(s.output -> 'file_revision_ids') AS document_count,
-  (
-    SELECT COALESCE(SUM(COALESCE(fr.size, fo.size, 0)), 0)
-    FROM jsonb_array_elements_text(s.output -> 'file_revision_ids') AS rev(value)
-    LEFT JOIN file_revisions fr ON fr.id = rev.value::uuid
-    LEFT JOIN file_objects fo ON fo.id = fr.file_object_id
-  ) AS document_size_bytes,
-  (
-    SELECT count(*) FILTER (WHERE fr.id IS NULL)
-    FROM jsonb_array_elements_text(s.output -> 'file_revision_ids') AS rev(value)
-    LEFT JOIN file_revisions fr ON fr.id = rev.value::uuid
-  ) AS unresolved_document_count
-FROM ai_pipeline_execution_steps s
-JOIN ai_pipeline_steps ps ON ps.id = s.ai_pipeline_step_id
-WHERE ps.endpoint = 'setExecutionContext'
-  AND s.created_at >= TIMESTAMPTZ '2026-06-29'
-  AND s.created_at <  TIMESTAMPTZ '2026-07-30'
-  AND s.deleted_at IS NULL
-  AND ps.deleted_at IS NULL
-ORDER BY s.id
-LIMIT 2000 OFFSET :n;  -- paginated across 6 pages (10,550 setExecutionContext rows)
-```
-
-`data/raw_pulls/sample_count_by_execution.csv` (2,148 executions) was created similarly, then reduced locally to the first `population_items_table_id` per execution by `sequence_id`:
-
-```sql
-SELECT
-  s.ai_pipeline_execution_id::text AS execution_id,
-  ps.sequence_id,
-  COALESCE(s.output->>'population_items_table_id', s.input->>'population_items_table_id') AS population_items_table_id,
-  (
-    SELECT count(*) FROM ai_message_table_rows mr
-    WHERE mr.deleted_at IS NULL
-      AND mr.ai_message_table_id = COALESCE(s.output->>'population_items_table_id', s.input->>'population_items_table_id')::uuid
-  ) AS sample_count
-FROM ai_pipeline_execution_steps s
-JOIN ai_pipeline_steps ps ON ps.id = s.ai_pipeline_step_id
-WHERE COALESCE(s.output->>'population_items_table_id', s.input->>'population_items_table_id') IS NOT NULL
-  AND s.created_at >= TIMESTAMPTZ '2026-06-29'
-  AND s.created_at <  TIMESTAMPTZ '2026-07-30'
-  AND s.deleted_at IS NULL
-  AND ps.deleted_at IS NULL
-ORDER BY s.id
-LIMIT 2000 OFFSET :n;  -- paginated across 4 pages (7,953 rows)
-```
-
-Both merged into `data/training_table.parquet` (3,946 rows, 26 columns): `document_mib` covers 3,864/3,946 rows (97.9%); `sample_count` is 0 for General/DesignAndImplementation/Other (no population testing occurs), populated for Sample (mean 11.0) and GeneralAndSample (mean 5.4).
-
-
-
 
 
 
@@ -271,3 +211,61 @@ Schema:
 | file_revision_ids | jsonb (array) |
 | procedure_raw | text |
 | procedure_column_id | text |
+
+
+#### Document Size & Sample Count Postgres
+
+Resolves `file_revision_ids` → `document_mib` and `population_items_table_id` → `sample_count`, both pulled via the Metabase SQL connector.
+
+`data/raw_pulls/document_size_by_execution.csv` (10,548 executions) was created by aggregating per-execution byte size via a correlated subquery (not `GROUP BY` — that made Postgres materialize the whole result before applying `LIMIT`, and timed out):
+
+```sql
+SELECT
+  s.ai_pipeline_execution_id::text AS execution_id,
+  jsonb_array_length(s.output -> 'file_revision_ids') AS document_count,
+  (
+    SELECT COALESCE(SUM(COALESCE(fr.size, fo.size, 0)), 0)
+    FROM jsonb_array_elements_text(s.output -> 'file_revision_ids') AS rev(value)
+    LEFT JOIN file_revisions fr ON fr.id = rev.value::uuid
+    LEFT JOIN file_objects fo ON fo.id = fr.file_object_id
+  ) AS document_size_bytes,
+  (
+    SELECT count(*) FILTER (WHERE fr.id IS NULL)
+    FROM jsonb_array_elements_text(s.output -> 'file_revision_ids') AS rev(value)
+    LEFT JOIN file_revisions fr ON fr.id = rev.value::uuid
+  ) AS unresolved_document_count
+FROM ai_pipeline_execution_steps s
+JOIN ai_pipeline_steps ps ON ps.id = s.ai_pipeline_step_id
+WHERE ps.endpoint = 'setExecutionContext'
+  AND s.created_at >= TIMESTAMPTZ '2026-06-29'
+  AND s.created_at <  TIMESTAMPTZ '2026-07-30'
+  AND s.deleted_at IS NULL
+  AND ps.deleted_at IS NULL
+ORDER BY s.id
+LIMIT 2000 OFFSET :n;  -- paginated across 6 pages (10,550 setExecutionContext rows)
+```
+
+`data/raw_pulls/sample_count_by_execution.csv` (2,148 executions) was created similarly, then reduced locally to the first `population_items_table_id` per execution by `sequence_id`:
+
+```sql
+SELECT
+  s.ai_pipeline_execution_id::text AS execution_id,
+  ps.sequence_id,
+  COALESCE(s.output->>'population_items_table_id', s.input->>'population_items_table_id') AS population_items_table_id,
+  (
+    SELECT count(*) FROM ai_message_table_rows mr
+    WHERE mr.deleted_at IS NULL
+      AND mr.ai_message_table_id = COALESCE(s.output->>'population_items_table_id', s.input->>'population_items_table_id')::uuid
+  ) AS sample_count
+FROM ai_pipeline_execution_steps s
+JOIN ai_pipeline_steps ps ON ps.id = s.ai_pipeline_step_id
+WHERE COALESCE(s.output->>'population_items_table_id', s.input->>'population_items_table_id') IS NOT NULL
+  AND s.created_at >= TIMESTAMPTZ '2026-06-29'
+  AND s.created_at <  TIMESTAMPTZ '2026-07-30'
+  AND s.deleted_at IS NULL
+  AND ps.deleted_at IS NULL
+ORDER BY s.id
+LIMIT 2000 OFFSET :n;  -- paginated across 4 pages (7,953 rows)
+```
+
+Both merged into `data/training_table.parquet` (3,946 rows, 26 columns): `document_mib` covers 3,864/3,946 rows (97.9%); `sample_count` is 0 for General/DesignA
