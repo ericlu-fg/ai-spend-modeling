@@ -15,16 +15,18 @@ General and Sample runs use separate equations. Each has two versions:
 
 Generated on **2026-08-10 ET** from the latest completed run per control since July 30, plus the original calibration executions.
 
+
 | Item                                                                          | Count |
-| ----------------------------------------------------------------------------- | ----: |
+| ----------------------------------------------------------------------------- | ----- |
 | Dataset rows                                                                  | 1,909 |
 | Rows with complete LangSmith cost attribution                                 | 1,869 |
-| Complete-cost rows excluded for an error/pending root                         |    53 |
-| Successful Sample rows excluded because sample-mapping inheritance was active |     8 |
+| Complete-cost rows excluded for an error/pending root                         | 53    |
+| Successful Sample rows excluded because sample-mapping inheritance was active | 8     |
 | Training-eligible rows                                                        | 1,808 |
-| Eligible rows with observed procedures                                        |   810 |
-| Eligible rows requiring an average                                            |   998 |
-| Rows excluded because cost attribution was incomplete                         |    40 |
+| Eligible rows with observed procedures                                        | 810   |
+| Eligible rows requiring an average                                            | 998   |
+| Rows excluded because cost attribution was incomplete                         | 40    |
+
 
 The auditable row-level dataset is [testing-agent-cost-training-data.csv](/Users/josh2/Documents/testing-agent-cost-training-data.csv). It includes the engagement/control, actual agent name, inputs, procedure source, actual cost, execution ID, engagement link, the main LangSmith thread, and the separate Run AI Prompt trace.
 
@@ -52,31 +54,35 @@ These coefficients are calculated automatically with positive Ridge linear regre
 
 Both versions were tested on the same held-out rows where procedures were actually observed.
 
-| Mode    | Version       | Training rows | Holdout rows |             MAE |   RMSE | Median % error | R² |
-| ------- | ------------- | ------------: | -----------: | --------------: | -----: | -------------: | --: |
-| General | Imputed       |         1,318 |           68 |   $1.48 | $2.48 |  78.5% |           0.50 |     |
-| General | Observed-only |           564 |           68 |   $1.85 | $3.33 |  66.1% |           0.11 |     |
-| Sample  | Imputed       |           400 |           17 |   $8.02 | $9.56 | 310.8% |          -2.78 |     |
-| Sample  | Observed-only |           161 |           17 | $11.93 | $12.11 | 591.2% |          -5.06 |     |
+
+| Mode    | Version       | Training rows | Holdout rows | MAE    | RMSE   | Median % error | R²    |
+| ------- | ------------- | ------------- | ------------ | ------ | ------ | -------------- | ----- |
+| General | Imputed       | 1,318         | 68           | $1.48  | $2.48  | 78.5%          | 0.50  |
+| General | Observed-only | 564           | 68           | $1.85  | $3.33  | 66.1%          | 0.11  |
+| Sample  | Imputed       | 400           | 17           | $8.02  | $9.56  | 310.8%         | -2.78 |
+| Sample  | Observed-only | 161           | 17           | $11.93 | $12.11 | 591.2%         | -5.06 |
+
 
 The imputed version is better for both modes on this holdout. Sample still generalizes poorly: its negative R² means that, on these 17 rows, it performed worse than simply predicting their average cost. None of these equations is production-ready.
 
 ## Measurements
 
-| Field               | Measurement                                                                                                                                                                                                                                                                               |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Mode                | Executed endpoint containing`populationTesting` = Sample; otherwise an endpoint containing `generalTesting` = General.                                                                                                                                                                |
-| Documents           | Count of file revision IDs frozen in the run’s Set Context output.                                                                                                                                                                                                                       |
-| Document size       | Sum of the stored sizes of those exact revisions, converted to MiB.                                                                                                                                                                                                                       |
-| Samples             | Non-deleted rows in the run’s saved population-items table. General uses 0.                                                                                                                                                                                                              |
-| Procedures          | Exact selected sheet value frozen in Set Context, never procedures generated later by the agent.                                                                                                                                                                                          |
-| Sample-mapping flag | Historical state of`ai-inherit-sample-mapping` at the Sample Identify Evidence step, reconstructed from firm-company and engagement feature-flag events.                                                                                                                                |
-| Page count          | Always blank and excluded for now.                                                                                                                                                                                                                                                        |
+
+| Field               | Measurement                                                                                                                                                                                                                                                                    |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Mode                | Executed endpoint containing`populationTesting` = Sample; otherwise an endpoint containing `generalTesting` = General.                                                                                                                                                         |
+| Documents           | Count of file revision IDs frozen in the run’s Set Context output.                                                                                                                                                                                                             |
+| Document size       | Sum of the stored sizes of those exact revisions, converted to MiB.                                                                                                                                                                                                            |
+| Samples             | Non-deleted rows in the run’s saved population-items table. General uses 0.                                                                                                                                                                                                    |
+| Procedures          | Exact selected sheet value frozen in Set Context, never procedures generated later by the agent.                                                                                                                                                                               |
+| Sample-mapping flag | Historical state of`ai-inherit-sample-mapping` at the Sample Identify Evidence step, reconstructed from firm-company and engagement feature-flag events.                                                                                                                       |
+| Page count          | Always blank and excluded for now.                                                                                                                                                                                                                                             |
 | Actual cost         | Main LangSmith thread root costs**plus** the separate Run AI Prompt root cost. Normal steps use their stored LangSmith run IDs; `runAIPrompt` is resolved through its exact Temporal workflow ID. Child citation/model calls are already included in each root’s `total_cost`. |
+
 
 The CSV links `main_langsmith_thread_url` to the complete set of primary testing-agent steps. Because Run AI Prompt is traced in a different LangSmith project, `run_ai_prompt_trace_url` links it separately. `actual_cost` combines both; the underlying IDs remain in the CSV for auditing.
 
-The model uses only rows for which every executed step can be attributed **and every LangSmith root has terminal `success` status**. Pending and errored roots remain in the audit CSV but are excluded from averages and model fitting. A Fieldguide execution `completed_at` value alone is not proof of a successful full run.
+The model uses only rows for which every executed step can be attributed **and every LangSmith root has terminal** `success` **status**. Pending and errored roots remain in the audit CSV but are excluded from averages and model fitting. A Fieldguide execution `completed_at` value alone is not proof of a successful full run.
 
 The program does not assume every pipeline has the same number of steps: some valid pipelines have four direct roots plus Run AI Prompt, while others have five directly linked roots and no separate Run AI Prompt step. Cached pending roots are refreshed on later runs so their cost is not frozen before completion.
 
@@ -86,27 +92,29 @@ For Sample runs, `ai-inherit-sample-mapping` changes the work being priced becau
 
 Metabase is queried against production database `67`. These tables provide run metadata and model inputs; cost is added separately from LangSmith
 
-| Table                           | What it returns for the dataset                                                                                                                                               |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ai_pipeline_executions`      | Execution ID, completion time, engagement, control row, pipeline ID, LangSmith thread ID and execution group ID; also identifies the latest completed run per control         |
+
+| Table                         | What it returns for the dataset                                                                                                                                             |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ai_pipeline_executions`      | Execution ID, completion time, engagement, control row, pipeline ID, LangSmith thread ID and execution group ID; also identifies the latest completed run per control       |
 | `ai_pipelines`                | Actual testing-agent pipeline name and confirmation that the entity type is`testing_workspace`; the agent name is the only source used to classify SOC, PCI, HITRUST or SOX |
-| `ai_pipeline_execution_steps` | Executed steps, each step's LangSmith run ID, Set Context output, population-items table ID and timing used to evaluate the sample-mapping flag at run time                   |
-| `ai_pipeline_steps`           | Step endpoint and sequence; used to classify General versus Sample and identify Set Context, Identify Evidence and Run AI Prompt                                              |
-| `engagements`                 | Engagement ID and name, firm owner, client company, engagement template and primary framework                                                                                 |
-| `companies`                   | Firm and client names; also supports the documented firm exclusions                                                                                                           |
-| `workplan_rows`               | Connects the executed control row to its workplan                                                                                                                             |
-| `workplans`                   | Workplan ID and name used in the engagement link and audit trail                                                                                                              |
-| `workplan_templates`          | Workplan template ID and name retained for later segmentation and auditing                                                                                                    |
-| `workplan_columns`            | Resolves the exact procedure-column ID selected at run time to its column title                                                                                               |
-| `workplan_section_rows`       | Most recent visible user-defined control key for the executed row                                                                                                             |
-| `frameworks`                  | Primary framework title retained as descriptive metadata; it never overrides the agent-name service line                                                                      |
+| `ai_pipeline_execution_steps` | Executed steps, each step's LangSmith run ID, Set Context output, population-items table ID and timing used to evaluate the sample-mapping flag at run time                 |
+| `ai_pipeline_steps`           | Step endpoint and sequence; used to classify General versus Sample and identify Set Context, Identify Evidence and Run AI Prompt                                            |
+| `engagements`                 | Engagement ID and name, firm owner, client company, engagement template and primary framework                                                                               |
+| `companies`                   | Firm and client names; also supports the documented firm exclusions                                                                                                         |
+| `workplan_rows`               | Connects the executed control row to its workplan                                                                                                                           |
+| `workplans`                   | Workplan ID and name used in the engagement link and audit trail                                                                                                            |
+| `workplan_templates`          | Workplan template ID and name retained for later segmentation and auditing                                                                                                  |
+| `workplan_columns`            | Resolves the exact procedure-column ID selected at run time to its column title                                                                                             |
+| `workplan_section_rows`       | Most recent visible user-defined control key for the executed row                                                                                                           |
+| `frameworks`                  | Primary framework title retained as descriptive metadata; it never overrides the agent-name service line                                                                    |
 | `feature_flags`               | Resolves the exact`ai-inherit-sample-mapping` flag ID                                                                                                                       |
-| `feature_flag_audit_logs`     | Historical enable and disable events used to reconstruct flag state when Sample Identify Evidence ran                                                                         |
-| `company_feature_flags`       | Firm-level assignment history for the sample-mapping flag                                                                                                                     |
-| `engagement_feature_flags`    | Engagement-level assignment history for the sample-mapping flag                                                                                                               |
-| `file_revisions`              | Stored byte size for each exact file revision frozen in Set Context                                                                                                           |
+| `feature_flag_audit_logs`     | Historical enable and disable events used to reconstruct flag state when Sample Identify Evidence ran                                                                       |
+| `company_feature_flags`       | Firm-level assignment history for the sample-mapping flag                                                                                                                   |
+| `engagement_feature_flags`    | Engagement-level assignment history for the sample-mapping flag                                                                                                             |
+| `file_revisions`              | Stored byte size for each exact file revision frozen in Set Context                                                                                                         |
 | `file_objects`                | Fallback file size and S3`agent_json_path` for extracted-text and image enrichment                                                                                          |
-| `ai_message_table_rows`       | Number of non-deleted samples in the run's saved population-items table                                                                                                       |
+| `ai_message_table_rows`       | Number of non-deleted samples in the run's saved population-items table                                                                                                     |
+
 
 The main SQL is in `feature_sql()` in the embedded program below. `hydrate_document_and_sample_counts()` runs the follow-up queries for document size, agent JSON path and sample count
 
@@ -121,6 +129,8 @@ LangSmith is not a Metabase table. It supplies actual dollar cost, root status a
 - Exclude demo/test firms and new Baker Tilly or Protiviti rows. The original audited calibration executions remain.
 - Keep `agent_variant` separate: ROC, SAQ, P+P, or Implemented when present in the agent name.
 - Use the most recent completed testing-workspace execution per control.
+
+
 
 ## Procedure Rules
 
@@ -154,8 +164,7 @@ The CSV records `observed_procedure_count`, `procedure_count_used`, `procedure_c
 
 The script reads Metabase, resolves LangSmith costs, rewrites the CSV/results, and retrains all four equations. Successful LangSmith matches are checkpointed locally.
 
-<details>
-<summary>Actual regression and data-refresh program</summary>
+Actual regression and data-refresh program
 
 ```python
 #!/usr/bin/env python3
@@ -1397,4 +1406,3 @@ if __name__ == "__main__":
     main()
 ```
 
-</details>

@@ -2,7 +2,106 @@
 Combine the test-agent traces in Langsmith with the Fieldguide traces in Postgres.
 
 
-### Dataset
+### Data filtering/manipulation
+#### `runs` table from Langsmith:
+Gives us the cost label for each run. 
+
+- Dropped 3.9% (1644/42148) of traces that have no `thread_id`, then created `thread_summary` table keyed on threads: 8,470 rows.
+- Dropped 2.7% (229/8470) starting in the July 14–17 outage window. 8,241 remain.
+- Nulled 5.6% (460/8241) of the remaining threads that had a cost-bearing (llm/tool) row with an error/pending status.
+- Kept threads with 0 cost-bearing rows, except nulled 12 more where `total_cost == 0` but `n_steps > 1` — a step beyond `setExecutionContext` was attempted (per Postgres) but errored at the app level before any LangSmith run was created.
+
+End result: **7,339 rows** of clean Langsmith execution cost data.
+
+
+#### `testing_agent_executions_postgres` from Postgres
+Gives us each testing-agent execution segmented by Fieldguide-level info (which firm, which agent)
+
+- Excluded firms with "sandbox", "demo", "fieldguide"
+- One-hot encoded compliance type
+
+
+
+#### `ai_pipeline_execution_steps_raw` rom Postgres
+Gives us what actually happened inside of an execution from Fieldguide POV to turn into features.
+i.e. which documents were selected, which procedures, which samples.
+
+- One-hot encoded V1 vs. V2 testing agents
+- One-hot encoded General vs. Population testing
+
+#### `
+
+
+
+
+#### Miscellaneous callouts.
+- 07/14-07/17: near-total Langsmith cost-pipeline breakage. Coverage drops to ~4-14%, and executions completed in this range have only partial information per thread.
+
+
+
+#### Document Size & Sample Count Postgres
+
+Resolves `file_revision_ids` → `document_mib` and `population_items_table_id` → `sample_count`, both pulled via the Metabase SQL connector.
+
+`data/raw_pulls/document_size_by_execution.csv` (10,548 executions) was created by aggregating per-execution byte size via a correlated subquery (not `GROUP BY` — that made Postgres materialize the whole result before applying `LIMIT`, and timed out):
+
+```sql
+SELECT
+  s.ai_pipeline_execution_id::text AS execution_id,
+  jsonb_array_length(s.output -> 'file_revision_ids') AS document_count,
+  (
+    SELECT COALESCE(SUM(COALESCE(fr.size, fo.size, 0)), 0)
+    FROM jsonb_array_elements_text(s.output -> 'file_revision_ids') AS rev(value)
+    LEFT JOIN file_revisions fr ON fr.id = rev.value::uuid
+    LEFT JOIN file_objects fo ON fo.id = fr.file_object_id
+  ) AS document_size_bytes,
+  (
+    SELECT count(*) FILTER (WHERE fr.id IS NULL)
+    FROM jsonb_array_elements_text(s.output -> 'file_revision_ids') AS rev(value)
+    LEFT JOIN file_revisions fr ON fr.id = rev.value::uuid
+  ) AS unresolved_document_count
+FROM ai_pipeline_execution_steps s
+JOIN ai_pipeline_steps ps ON ps.id = s.ai_pipeline_step_id
+WHERE ps.endpoint = 'setExecutionContext'
+  AND s.created_at >= TIMESTAMPTZ '2026-06-29'
+  AND s.created_at <  TIMESTAMPTZ '2026-07-30'
+  AND s.deleted_at IS NULL
+  AND ps.deleted_at IS NULL
+ORDER BY s.id
+LIMIT 2000 OFFSET :n;  -- paginated across 6 pages (10,550 setExecutionContext rows)
+```
+
+`data/raw_pulls/sample_count_by_execution.csv` (2,148 executions) was created similarly, then reduced locally to the first `population_items_table_id` per execution by `sequence_id`:
+
+```sql
+SELECT
+  s.ai_pipeline_execution_id::text AS execution_id,
+  ps.sequence_id,
+  COALESCE(s.output->>'population_items_table_id', s.input->>'population_items_table_id') AS population_items_table_id,
+  (
+    SELECT count(*) FROM ai_message_table_rows mr
+    WHERE mr.deleted_at IS NULL
+      AND mr.ai_message_table_id = COALESCE(s.output->>'population_items_table_id', s.input->>'population_items_table_id')::uuid
+  ) AS sample_count
+FROM ai_pipeline_execution_steps s
+JOIN ai_pipeline_steps ps ON ps.id = s.ai_pipeline_step_id
+WHERE COALESCE(s.output->>'population_items_table_id', s.input->>'population_items_table_id') IS NOT NULL
+  AND s.created_at >= TIMESTAMPTZ '2026-06-29'
+  AND s.created_at <  TIMESTAMPTZ '2026-07-30'
+  AND s.deleted_at IS NULL
+  AND ps.deleted_at IS NULL
+ORDER BY s.id
+LIMIT 2000 OFFSET :n;  -- paginated across 4 pages (7,953 rows)
+```
+
+Both merged into `data/training_table.parquet` (3,946 rows, 26 columns): `document_mib` covers 3,864/3,946 rows (97.9%); `sample_count` is 0 for General/DesignAndImplementation/Other (no population testing occurs), populated for Sample (mean 11.0) and GeneralAndSample (mean 5.4).
+
+
+
+
+
+
+### Datasets
 #### Langsmith Runs S3
 Gives us the cost label for each run. 
 
@@ -51,11 +150,10 @@ SELECT * FROM read_parquet(
 | year | bigint |
 
 #### Testing Agent Executions Postgres
-Gives us each testing-agent execution segmented by Fieldguide-level info (which firm, which agent)
 
 `data/testing_agent_executions_postgres.csv` was created by:
 
-Query run in Metabase (production database `67`) against **Postgres**, deduped to the latest completed execution per control and filtered to the June 30 – July 28, 2026 window.
+Query run in Metabase against **Postgres**, deduped to the latest completed execution per control and filtered to the June 30 – July 28, 2026 window.
 
 ```sql
 WITH ranked AS (
@@ -64,6 +162,7 @@ WITH ranked AS (
     x.workplan_row_id,
     x.engagement_id,
     x.langsmith_thread_id,
+    x.completed_at,
     p.title AS agent_name,
     ROW_NUMBER() OVER (
       PARTITION BY x.workplan_row_id
@@ -75,13 +174,14 @@ WITH ranked AS (
     AND x.completed_at IS NOT NULL
     AND x.workplan_row_id IS NOT NULL
     AND p.deleted_at IS NULL
-    AND p.entity_type = 'testing_workspace'
+    AND p.entity_type = 'testing_workspace' -- audit-framework tagged pipeline.
 )
 SELECT
   r.execution_id,
   r.workplan_row_id,
   r.engagement_id,
   r.langsmith_thread_id,
+  r.completed_at,
   r.agent_name,
   r.latest_rank,
   c.name AS firm_name,
@@ -89,10 +189,23 @@ SELECT
 FROM ranked r
 JOIN engagements e ON e.id = r.engagement_id AND e.deleted_at IS NULL
 JOIN companies c ON c.id = e.firm_owner_company_id AND c.deleted_at IS NULL
-WHERE r.latest_rank = 1
-  AND r.completed_at >= TIMESTAMPTZ '2026-06-30'
-  AND r.completed_at <  TIMESTAMPTZ '2026-07-29'
-  AND e.name NOT ILIKE '%DO NOT USE%'
+WHERE (
+  r.execution_id IN ( -- 6 Genpact POC executions Josh flagged as a real customer,
+                       -- not demo data -- bypass the demo-name filter for these
+    '2a88f328-661f-46d8-bbb7-e262b3a1228c', '406934e9-12da-4812-96d2-25ce0a484fd3',
+    '3c93d06d-a3b9-48f6-82ef-bdeac54afbae', '4f1879e4-c681-4081-8e56-690cbd292c7b',
+    '6fcb72a2-30a9-4b73-9066-d5f888eeff70', '23cda749-b1d3-475e-a4eb-c242974faafa'
+  )
+  OR (
+    r.latest_rank = 1
+    AND r.completed_at >= TIMESTAMPTZ '2026-06-30'
+    AND r.completed_at <  TIMESTAMPTZ '2026-07-29'
+    AND e.name NOT ILIKE '%DO NOT USE%'
+    AND c.name NOT ILIKE '%demo%'
+    AND c.name NOT ILIKE '%sandbox%'
+    AND c.name NOT ILIKE '%fieldguide%'
+  )
+)
 ORDER BY r.completed_at;
 ```
 
@@ -112,9 +225,6 @@ Schema:
 | engagement_name | text |
 
 #### AI Pipeline Execution Steps Postgres
-
-Gives us what actually happened inside of an execution from Fieldguide POV to turn into features.
-i.e. which documents were selected, which procedures, which samples.
 
 ```sql
 SELECT
@@ -141,6 +251,8 @@ ORDER BY s.id
 LIMIT 2000 OFFSET :n;  -- paginated across 32 calls, offsets 0, 2000, ..., 62000
 ```
 
+This raw file is a superset of the known testing-agent execution set (16,533 distinct execution_ids vs. 5,004 known ones). Checked what the extra 11,534 actually are, on a random sample of 300: **~49% are a genuinely different `entity_type`** (`sheets`, an unrelated Fieldguide product), and **~51% are still `entity_type = 'testing_workspace'`** but excluded from `testing_agent_executions_postgres.csv` by its own stricter filters (lost the `latest_rank = 1` tiebreak, fell just outside the exact date window, or a `DO NOT USE` engagement) — not because they're a different pipeline type. So filtering this file down to the known execution set is doing double duty: dropping unrelated products *and* re-applying dedup/date/exclusion logic already baked into the executions query.
+
 `file_revision_ids` and `procedure_raw` are only non-null on whichever row is the actual "Set Context" step — `NULL` on every other step type, which is expected.
 
 `langsmith_run_id` equals `step_id` in every row sampled — another naming convention worth relying on, not yet exhaustively verified across the full pull.
@@ -159,7 +271,3 @@ Schema:
 | file_revision_ids | jsonb (array) |
 | procedure_raw | text |
 | procedure_column_id | text |
-
-
-
-
