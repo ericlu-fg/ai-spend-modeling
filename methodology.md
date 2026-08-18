@@ -27,12 +27,19 @@ i.e. which documents were selected, which procedures, which samples.
 
 - One-hot encoded V1 vs. V2 testing agents
 - One-hot encoded General vs. Population testing
+- Parsed `procedure_count` from `procedure_raw` via Josh's `count_procedures()` fallback order
 
 #### `document_size_by_execution` and `sample_count_by_execution` from Postgres
 Merges in document size & sample data
 
 - Left-merged `document_size_by_execution.csv` on `execution_id`; converted bytes -> MiB
 - Left-merged `sample_count_by_execution.csv` on `execution_id`; forced to 0 for non-`POP` executions
+
+#### Sample-mapping-inheritance flag
+Excludes Sample-mode executions where `ai-inherit-sample-mapping` was active, mirroring Josh's `excluded_flag_active` treatment (`try again (from Josh).md:89, 639-646`) — a flag-active run reuses a previously-saved sample-to-document mapping instead of doing fresh classification, so it's not representative of the work the Sample model is meant to price.
+
+- Resolved point-in-time enabled/disabled status per execution (company OR engagement level, as of the Sample "Identify Evidence" step) from `data/raw_pulls/sample_mapping_flag_events.csv` (`feature_flags` + `feature_flag_audit_logs` + `company_feature_flags` + `engagement_feature_flags`) joined via `data/raw_pulls/engagement_firm_owner.csv` (`engagements.firm_owner_company_id`)
+- Dropped 8/647 `POP == 1` executions where the flag was active
 
 
 
@@ -268,4 +275,40 @@ ORDER BY s.id
 LIMIT 2000 OFFSET :n;  -- paginated across 4 pages (7,953 rows)
 ```
 
-Both merged into `data/training_table.parquet` (3,946 rows, 26 columns): `document_mib` covers 3,864/3,946 rows (97.9%); `sample_count` is 0 for General/DesignA
+Both merged into `data/training_table.parquet` (3,946 rows, 26 columns): `document_mib` covers 3,864/3,946 rows (97.9%); `sample_count` is 0 for General/DesignAndImplementation/Other (no population testing occurs), populated for Sample.
+
+#### Sample Mapping Inheritance Flag Postgres
+
+Resolves whether `ai-inherit-sample-mapping` was active for a given execution, mirroring Josh's point-in-time `LATERAL` join logic (`try again (from Josh).md:419-436, 514-559`).
+
+`data/raw_pulls/sample_mapping_flag_events.csv` (37 rows, one flag) unions three sources into a single enable/disable timeline per company or engagement:
+
+```sql
+WITH flag AS (
+  SELECT id FROM feature_flags WHERE name = 'ai-inherit-sample-mapping' AND deleted_at IS NULL LIMIT 1
+)
+SELECT 'company' AS target_type, l.target_id::text AS target_id, l.action, l.created_at
+FROM feature_flag_audit_logs l JOIN flag f ON f.id = l.feature_flag_id
+WHERE l.target_type = 'company'
+UNION ALL
+SELECT 'engagement', l.target_id::text, l.action, l.created_at
+FROM feature_flag_audit_logs l JOIN flag f ON f.id = l.feature_flag_id
+WHERE l.target_type = 'engagement'
+UNION ALL
+SELECT 'company', cf.company_id::text, 'enabled', cf.created_at
+FROM company_feature_flags cf JOIN flag f ON f.id = cf.feature_flag_id
+UNION ALL
+SELECT 'engagement', ef.engagement_id::text, 'enabled', ef.created_at
+FROM engagement_feature_flags ef JOIN flag f ON f.id = ef.feature_flag_id
+ORDER BY target_type, target_id, created_at;
+```
+
+`data/raw_pulls/engagement_firm_owner.csv` (87 rows) resolves `engagement_id → firm_owner_company_id` for every engagement with a `POP == 1` execution, since the flag can be set at either grain:
+
+```sql
+SELECT id AS engagement_id, firm_owner_company_id
+FROM engagements
+WHERE id IN (...);
+```
+
+In the notebook: for each `POP == 1` execution, resolve enabled/disabled as of its Sample "Identify Evidence" step timestamp (company OR engagement, most-recent-event-at-or-before wins; a later "disabled" event implies it was on before that) — `sample_mapping_filter_status` lands on `not_applicable_general` (General), `excluded_flag_active`, or `eligible_flag_off`. 8/647 `POP == 1` rows were flag-active and dropped.
