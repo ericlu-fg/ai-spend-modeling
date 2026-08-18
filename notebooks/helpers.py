@@ -5,6 +5,74 @@ import re
 
 import pandas as pd
 
+_LANGSMITH_WINDOW_START = "2026-06-30 00:00:00+00"
+_LANGSMITH_WINDOW_END = "2026-07-29 00:00:00+00"
+_COST_TOKEN_COLS = [
+    "total_cost",
+    "prompt_cost",
+    "completion_cost",
+    "total_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+]
+
+
+def _thread_summary(
+    con,
+    window_start=_LANGSMITH_WINDOW_START,
+    window_end=_LANGSMITH_WINDOW_END,
+):
+    """One row per LangSmith thread: cost/token sums and completeness flags.
+
+    Empty llm/tool set -> cost 0. Any error/pending llm/tool row -> cost None.
+    All llm/tool success -> real sum. Does not drop incomplete threads.
+    """
+    thread_summary = con.sql(f"""
+        WITH trace_thread_map AS (
+            SELECT
+                trace_id,
+                any_value(json_extract_string(extra, '$.metadata.thread_id')) AS thread_id
+            FROM runs
+            WHERE json_extract_string(extra, '$.metadata.thread_id') IS NOT NULL
+            GROUP BY trace_id
+        )
+        SELECT
+            m.thread_id,
+            any_value(r.session_id) AS session_id,
+            min(r.start_time) AS thread_start_time,
+            max(r.end_time) AS thread_end_time,
+            sum(r.total_cost) FILTER (WHERE r.run_type IN ('llm', 'tool')) AS total_cost_raw,
+            sum(r.prompt_cost) FILTER (WHERE r.run_type IN ('llm', 'tool')) AS prompt_cost_raw,
+            sum(r.completion_cost) FILTER (WHERE r.run_type IN ('llm', 'tool')) AS completion_cost_raw,
+            sum(r.total_tokens) FILTER (WHERE r.run_type IN ('llm', 'tool')) AS total_tokens_raw,
+            sum(r.prompt_tokens) FILTER (WHERE r.run_type IN ('llm', 'tool')) AS prompt_tokens_raw,
+            sum(r.completion_tokens) FILTER (WHERE r.run_type IN ('llm', 'tool')) AS completion_tokens_raw,
+            count(*) FILTER (WHERE r.run_type IN ('llm', 'tool') AND r.status = 'success') AS n_cost_bearing_success,
+            count(*) FILTER (WHERE r.run_type IN ('llm', 'tool') AND r.status = 'error') AS n_cost_bearing_error,
+            count(*) FILTER (WHERE r.run_type IN ('llm', 'tool') AND r.status = 'pending') AS n_cost_bearing_pending,
+            count(*) FILTER (WHERE r.run_type IN ('llm', 'tool')) AS n_cost_bearing_rows,
+            count(*) FILTER (WHERE r.run_type = 'llm') AS n_llm_calls,
+            count(*) FILTER (WHERE r.run_type = 'tool') AS n_tool_calls,
+            count(*) FILTER (WHERE r.run_type = 'chain') AS n_chain_steps,
+            count(DISTINCT r.trace_id) AS n_traces,
+            count(*) AS n_rows
+        FROM runs r
+        JOIN trace_thread_map m ON m.trace_id = r.trace_id
+        GROUP BY m.thread_id
+        HAVING min(r.start_time) >= TIMESTAMPTZ '{window_start}'
+           AND min(r.start_time) <  TIMESTAMPTZ '{window_end}'
+    """).df()
+
+    thread_summary["all_cost_bearing_success"] = (
+        thread_summary["n_cost_bearing_success"] == thread_summary["n_cost_bearing_rows"]
+    )
+    for col in _COST_TOKEN_COLS:
+        raw = thread_summary[f"{col}_raw"]
+        value = raw.where(thread_summary["all_cost_bearing_success"])
+        value = value.mask(thread_summary["n_cost_bearing_rows"] == 0, 0)
+        thread_summary[col] = value
+    return thread_summary
+
 
 def _one_hot_from_endpoint(steps, endpoint_to_label, id_col="execution_id", endpoint_col="endpoint"):
     """One-hot encode a mutually-exclusive set of endpoints per id_col.
