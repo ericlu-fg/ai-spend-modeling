@@ -252,6 +252,44 @@ def _merge_sample_count(df, sample_count):
     return out
 
 
+def _char_count_by_execution(execution_file_revisions, agent_json_paths, char_counts):
+    """Aggregate file-revision-level char counts up to execution level.
+
+    A file_revision contributes 0 (not NaN) to the sum when unresolved, so
+    char_count_total stays comparable across executions; unresolved_char_count_document_count
+    tracks how many of an execution's documents are missing a count, whether
+    because there's no S3 path, the fetch errored, or the fetch just hasn't
+    reached it yet (char_counts.csv fills in incrementally as the S3 pull runs).
+    """
+    # execution_file_revisions has one row per (execution, step, file_revision) — the
+    # same file_revision_ids array gets echoed across several steps of an execution,
+    # so dedupe to one row per (execution, file_revision) before aggregating.
+    resolved = execution_file_revisions.drop_duplicates(
+        subset=["execution_id", "file_revision_id"]
+    ).merge(
+        agent_json_paths[["file_revision_id", "agent_json_path"]],
+        on="file_revision_id",
+        how="left",
+    ).merge(
+        char_counts[["file_revision_id", "char_count"]],
+        on="file_revision_id",
+        how="left",
+    )
+    resolved["unresolved"] = resolved["char_count"].isna()
+    return (
+        resolved.groupby("execution_id")
+        .agg(
+            char_count_total=("char_count", "sum"),
+            unresolved_char_count_document_count=("unresolved", "sum"),
+        )
+        .reset_index()
+    )
+
+
+def _merge_char_count(df, char_count_by_execution):
+    return df.merge(char_count_by_execution, on="execution_id", how="left")
+
+
 def _resolve_flag_enabled(target_type, target_id, ref_time, events):
     """Point-in-time flag state, mirroring Josh's LATERAL join (try again (from Josh).md:514-559).
 
