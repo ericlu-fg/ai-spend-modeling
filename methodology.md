@@ -14,14 +14,14 @@ Gives us the cost label for each run.
 End result: **7,339 rows** of clean Langsmith execution cost data.
 
 
-#### `testing_agent_executions_postgres` from Postgres
+#### `testing_agent_executions_postgres.csv` from Postgres
 Gives us each testing-agent execution segmented by Fieldguide-level info (which firm, which agent)
 
 - Excluded firms with "sandbox", "demo", "fieldguide"
 - One-hot encoded compliance type
 
 
-#### `ai_pipeline_execution_steps_raw` from Postgres
+#### `ai_pipeline_execution_steps_raw.csv` from Postgres
 Gives us what actually happened inside of an execution from Fieldguide POV to turn into features.
 i.e. which documents were selected, which procedures, which samples.
 
@@ -29,11 +29,18 @@ i.e. which documents were selected, which procedures, which samples.
 - One-hot encoded General vs. Population testing
 - Parsed `procedure_count` from `procedure_raw` via Josh's `count_procedures()` fallback order
 
-#### `document_size_by_execution` and `sample_count_by_execution` from Postgres
+#### `document_size_by_execution.csv` and `sample_count_by_execution.csv` from Postgres
 Merges in document size & sample data
 
 - Left-merged `document_size_by_execution.csv` on `execution_id`; converted bytes -> MiB
 - Left-merged `sample_count_by_execution.csv` on `execution_id`; forced to 0 for non-`POP` executions
+
+#### `char_counts.csv` from S3:
+Give us the actual character count for documents from `file_revision_id`
+
+Fetches actual JSON content from `fg-storage`, parses it (list of {chunk_type, chunk_id, markdown_content}, and sums the length of markdown_content) across all chunks
+
+
 
 #### Sample-mapping-inheritance flag
 Excludes Sample-mode executions where `ai-inherit-sample-mapping` was active, mirroring Josh's `excluded_flag_active` treatment (`try again (from Josh).md:89, 639-646`) — a flag-active run reuses a previously-saved sample-to-document mapping instead of doing fresh classification, so it's not representative of the work the Sample model is meant to price.
@@ -312,3 +319,9 @@ WHERE id IN (...);
 ```
 
 In the notebook: for each `POP == 1` execution, resolve enabled/disabled as of its Sample "Identify Evidence" step timestamp (company OR engagement, most-recent-event-at-or-before wins; a later "disabled" event implies it was on before that) — `sample_mapping_filter_status` lands on `not_applicable_general` (General), `excluded_flag_active`, or `eligible_flag_off`. 8/647 `POP == 1` rows were flag-active and dropped.
+
+#### Character counts per document
+`fg-storage` S3 bucket accessed w/ `fg-production-db` AWS profile.
+- Keys look like: 
+  - `production/company/<id>/<uuid>-agent-json.json` or
+  - `production/request/<id>/<uuid>-agent-json.json`
